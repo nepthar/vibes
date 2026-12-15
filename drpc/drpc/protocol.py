@@ -1,7 +1,8 @@
 """The wire format.
 
-Everything is a line. A line that parses as a JSON object (or an array of
-them, a JSON-RPC batch) is a JSON-RPC 2.0 frame and gets one JSON line back,
+Everything is a line. A JSON object with a "drpc" key (and no "jsonrpc") is
+the handshake layer (see auth.py). A line that parses as any other JSON
+object (or an array of them, a JSON-RPC batch) is a JSON-RPC 2.0 frame and gets one JSON line back,
 unless it was a notification. Any other line is English, and gets an English
 reply: lines of text ending with a line holding only ".", with leading dots
 doubled (SMTP-style dot-stuffing) so a "." inside the reply can't end it early.
@@ -17,7 +18,7 @@ TERMINATOR = "."
 
 
 def classify(line: str) -> tuple[str, object]:
-    """Returns ("rpc", obj), ("text", str), ("bad_json", why), or ("blank", None)."""
+    """Returns ("drpc", obj), ("rpc", obj), ("text", str), ("bad_json", why), or ("blank", None)."""
     s = line.strip()
     if not s:
         return "blank", None
@@ -29,7 +30,7 @@ def classify(line: str) -> tuple[str, object]:
                 return "bad_json", str(e)
             return "text", s
         if isinstance(obj, dict):
-            return "rpc", obj
+            return ("drpc" if "drpc" in obj and "jsonrpc" not in obj else "rpc"), obj
         if isinstance(obj, list) and obj and all(isinstance(o, dict) for o in obj):
             return "rpc", obj
     return "text", s

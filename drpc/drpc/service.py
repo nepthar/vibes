@@ -5,7 +5,7 @@ import inspect
 import logging
 from typing import Callable
 
-from . import help
+from . import auth, help
 from .errors import INVALID_REQUEST, METHOD_NOT_FOUND, SERVER_ERROR, RpcError
 from .methods import Method
 from .request import RequestContext
@@ -48,9 +48,15 @@ class Service:
         english_for_anonymous: bool = False,
         bytes_per_sec: float | None = None,
         burst_bytes: float = 64_000,
+        version: str = "",
+        login: str = "none",
+        cleartext_login: bool = False,
     ):
+        if login not in auth.LOGIN_MODES:
+            raise ValueError(f"login must be one of {auth.LOGIN_MODES}, not {login!r}")
         self.name = name
         self.description = description
+        self.version = version  # shown in the handshake's welcome
         self.instructions = instructions  # extra guidance for the English side
         self.model = model
         self.effort = effort
@@ -61,6 +67,9 @@ class Service:
         self.methods: dict[str, Method] = {}
         self.context_providers: list[Callable] = []
         self.auth_hook: Callable | None = None
+        self.login = login  # "none", "optional", or "required"; see auth.py
+        self.login_hook: Callable | None = None
+        self.cleartext_login = cleartext_login  # allow login over plain TCP: development only
         self.english_for_anonymous = english_for_anonymous  # LLM costs money; anonymous peers get help + JSON-RPC
         self.bytes_per_sec = bytes_per_sec  # None: unthrottled
         self.burst_bytes = burst_bytes
@@ -103,6 +112,26 @@ class Service:
         """
         self.auth_hook = fn
         return fn
+
+    def password_check(self, fn: Callable) -> Callable:
+        """Decorator. Checks the username and password a client logs in with.
+
+        It gets (session, username, password) and returns the user the
+        connection acts as from then on, or None (or raises PermissionError)
+        if they don't match. May be async; a sync hook runs on a thread, so
+        it can hash at leisure. See drpc.auth.verify_password. Logging in
+        only happens in the handshake, and only if Service(login=...) is
+        "optional" or "required".
+        """
+        self.login_hook = fn
+        return fn
+
+    def check_config(self) -> None:
+        """Raise ValueError if the login settings don't add up. serve() calls this."""
+        if self.login != "none" and self.login_hook is None:
+            raise ValueError(f'login="{self.login}" needs a @svc.password_check hook')
+        if self.login == "none" and self.login_hook is not None:
+            raise ValueError('there\'s a @svc.password_check hook, but login="none"; set login="optional" or "required"')
 
     async def admit(self, session: Session) -> None:
         if self.auth_hook is None:
@@ -187,12 +216,16 @@ class Service:
 
     # -- running -------------------------------------------------------------
 
-    def run(self, address: str = "127.0.0.1:7700") -> None:
-        """Serve forever. `address` is "host:port", "unix:/path/to.sock", or "stdio"."""
-        from .server import serve
+    def run(self, address: str = "127.0.0.1:7700", *, certfile: str | None = None, keyfile: str | None = None) -> None:
+        """Serve forever. `address` is "host:port", "tls:host:port", "unix:/path/to.sock", or "stdio".
+
+        TLS needs `certfile` (PEM, with the chain) and usually `keyfile`.
+        """
+        from .server import serve, tls_context
 
         logging.basicConfig(level=logging.INFO, format="%(asctime)s drpc %(message)s")
+        ssl = tls_context(certfile, keyfile) if certfile else None
         try:
-            asyncio.run(serve(self, address))
+            asyncio.run(serve(self, address, ssl=ssl))
         except KeyboardInterrupt:
             pass

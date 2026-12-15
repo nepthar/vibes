@@ -4,26 +4,72 @@
         c.call("todo.add", text="buy milk")
         c.todo.add(text="buy milk")   # same thing
         print(c.ask("what's on my list?"))
+
+    with Client("tls:todo.example.com:7701") as c:   # logs in with ~/.netrc's entry, if any
+        print(c.welcome["user"])
+
+Connecting sends the handshake hello (see auth.py): with credentials if you
+pass them or ~/.netrc has an entry for the host, without otherwise.
 """
 
 import json
 import socket
+import ssl
 
+from . import auth
 from .errors import RpcError
 from .protocol import decode_text_line, dumps
 
 
+class HandshakeError(ConnectionError):
+    """The server turned the connection away during the handshake."""
+
+
 class Client:
-    def __init__(self, address: str = "127.0.0.1:7700", timeout: float | None = 300):
+    def __init__(
+        self,
+        address: str = "127.0.0.1:7700",
+        timeout: float | None = 300,
+        *,
+        cafile: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        netrc: bool | str = True,
+    ):
+        """`address` is "host:port", "tls:host:port", or "unix:/path". For TLS,
+        `cafile` trusts a specific CA or self-signed cert instead of the system's.
+
+        Credentials are `user` and `password` if given, else the ~/.netrc entry
+        for the host (`netrc` can name another file, or be False to skip it).
+        """
         if address.startswith("unix:"):
             self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._sock.connect(address.removeprefix("unix:"))
         else:
-            host, _, port = address.rpartition(":")
-            self._sock = socket.create_connection((host or "127.0.0.1", int(port)))
+            tls = address.startswith("tls:")
+            host, _, port = address.removeprefix("tls:").rpartition(":")
+            host = host or "127.0.0.1"
+            self._sock = socket.create_connection((host, int(port)))
+            if tls:
+                ctx = ssl.create_default_context(cafile=cafile)
+                self._sock = ctx.wrap_socket(self._sock, server_hostname=host)
         self._sock.settimeout(timeout)
         self._file = self._sock.makefile("rwb")
         self._next_id = 0
+        if user is None and password is None and netrc:
+            user, password = auth.netrc_credentials(address, None if netrc is True else netrc) or (None, None)
+        self.welcome = self._handshake(user, password)
+
+    def _handshake(self, user, password) -> dict:
+        self._send(dumps(auth.hello(user, password)))
+        reply = json.loads(self._readline())
+        if reply.get("drpc") == "welcome":
+            return reply
+        self.close()
+        if "error" in reply:  # the @svc.authenticate hook refused us before we said anything
+            e = reply["error"]
+            raise RpcError(e["code"], e["message"], e.get("data"))
+        raise HandshakeError(reply.get("message", "handshake failed"))
 
     def call(self, method: str, *args, **kwargs):
         """Call a method; returns its result or raises RpcError."""

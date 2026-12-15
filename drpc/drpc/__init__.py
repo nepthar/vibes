@@ -3,7 +3,8 @@
 from .client import Client
 from .errors import RpcError, error
 from .request import RequestContext
+from .schema import Visible
 from .service import Service
 from .session import Session
 
-__all__ = ["Client", "RequestContext", "RpcError", "Service", "Session", "error"]
+__all__ = ["Client", "RequestContext", "RpcError", "Service", "Session", "Visible", "error"]

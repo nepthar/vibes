@@ -3,10 +3,13 @@
     uv run python examples/todo.py                        # TCP on 127.0.0.1:7700 (anonymous)
     uv run python examples/todo.py unix:/tmp/todo.sock    # Unix socket: you're your OS user
     uv run python examples/todo.py stdio                  # stdin/stdout: also your OS user
+    uv run python examples/todo.py tls:0.0.0.0:7701 cert.pem key.pem   # TLS, for real networks
 
-Then `nc -U /tmp/todo.sock` (or `nc 127.0.0.1 7700`) and type any of:
+Then connect with `drpc connect unix:/tmp/todo.sock` (or `nc -U /tmp/todo.sock`,
+or `drpc connect 127.0.0.1:7700`) and type any of:
 
     help
+    whoami
     {"jsonrpc":"2.0","id":1,"method":"todo.add","params":{"text":"buy milk"}}
     remind me to call the dentist, it's urgent
 """
@@ -17,26 +20,36 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
 
-from drpc import RequestContext, Service, Session, error
+from drpc import RequestContext, Service, Session, Visible, error
+from drpc.auth import hash_password, verify_password
 
 svc = Service(
     "todo",
     "A small in-memory todo list with tags and priorities.",
     instructions="Items are numbered by id. Prefer showing lists compactly, one item per line.",
     bytes_per_sec=2_000,  # per user: ~500 tokens/s of English, plenty of JSON-RPC
+    version="1.0",
+    # Logging in is optional: on the Unix socket you're already your OS user.
+    # Over TCP, `drpc connect` logs in with ~/.netrc, e.g.
+    #     machine 127.0.0.1 login alice password wonderland
+    login="optional",
+    cleartext_login=True,  # allows that over plain TCP. Development only: use tls: on a real network.
 )
 
 Priority = Literal["low", "normal", "high"]
 
 
+# Fields marked Visible are ones the server LLM may read: ids, flags, enums,
+# and timestamps the daemon set can't carry instructions. Text and tags were
+# typed by people, so they stay hidden and only reach the reply template.
 @dataclass
 class Item:
-    id: int
+    id: Annotated[int, Visible]
     text: str
-    priority: Priority = "normal"
+    priority: Annotated[Priority, Visible] = "normal"
     tags: list[str] = field(default_factory=list)
-    done: bool = False
-    created: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    done: Annotated[bool, Visible] = False
+    created: Annotated[str, Visible] = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     by: str | None = None
 
 
@@ -58,6 +71,19 @@ def remember(session: Session) -> str | None:
         session.state["previous_session"] = last_seen.get(session.user)
         last_seen[session.user] = session.connected_at.isoformat(timespec="seconds")
     return session.user
+
+
+# Demo accounts. A real service would keep hash_password() output in a file
+# or database, never the passwords themselves.
+USERS = {"alice": hash_password("wonderland"), "bob": hash_password("builder")}
+_NOBODY = hash_password("no such user")  # so unknown names take as long to fail as wrong passwords
+
+
+@svc.password_check
+def check_password(session: Session, username: str, password: str) -> str | None:
+    if verify_password(password, USERS.get(username, _NOBODY)) and username in USERS:
+        return username
+    return None
 
 
 @svc.llm_context
@@ -174,9 +200,9 @@ def remove(req: Remove) -> bool | NotFound:
 
 @dataclass
 class Stats:
-    open: int
-    done: int
-    open_by_tag: dict[str, int]
+    open: Annotated[int, Visible]
+    done: Annotated[int, Visible]
+    open_by_tag: dict[str, int]  # the keys are tags people typed
 
 
 @svc.method("todo.stats")
@@ -191,4 +217,5 @@ async def stats() -> Stats:
 
 
 if __name__ == "__main__":
-    svc.run(sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:7700")
+    address, *cert = sys.argv[1:] or ["127.0.0.1:7700"]
+    svc.run(address, certfile=cert[0] if cert else None, keyfile=cert[1] if len(cert) > 1 else None)

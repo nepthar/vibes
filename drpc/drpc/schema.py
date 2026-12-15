@@ -3,12 +3,39 @@
 Supported: str, int, float, bool, None, list[X], tuple[X, ...], set[X], dict,
 Literal[...], X | Y, Optional[X], Any, Annotated[X, "description"], and
 dataclasses (as objects).
+
+Annotated[X, Visible] marks a field the server LLM may read (see blind.py).
+It shows up in the schema as "x-llm-visible": true.
 """
 
 import dataclasses
 import inspect
 import types
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+
+
+class _Visible:
+    """Annotated marker: the server LLM may read this field's value.
+
+        @dataclass
+        class Item:
+            id: Annotated[int, Visible]
+            done: Annotated[bool, "finished?", Visible] = False
+            text: str = ""          # still hidden
+
+    Results are hidden from the LLM by default because text in them may have
+    been written by someone else, and text the LLM reads can steer it. Mark a
+    field visible when its values can't carry instructions (ids, counts,
+    flags, enums, timestamps the daemon set) or when you trust whoever wrote
+    them. A visible field is visible whole, nested fields included.
+    """
+
+    def __repr__(self) -> str:
+        return "Visible"
+
+
+Visible = _Visible()
+VISIBLE_KEY = "x-llm-visible"
 
 _PRIMITIVES = {str: "string", int: "integer", float: "number", bool: "boolean", type(None): "null"}
 _SEQUENCES = (list, tuple, set, frozenset)
@@ -25,6 +52,8 @@ def type_schema(tp) -> dict:
         desc = next((m for m in meta if isinstance(m, str)), None)
         if desc:
             schema["description"] = desc
+        if any(m is Visible for m in meta):
+            schema[VISIBLE_KEY] = True
         return schema
 
     if origin in (Union, types.UnionType):

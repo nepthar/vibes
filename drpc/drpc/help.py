@@ -43,6 +43,7 @@ def summary(service) -> str:
             lines.append(f"  {label:<{width}}{service.groups.get(g, '')}".rstrip())
         lines += ["", 'Try "help <group>" to list a group\'s methods.']
     lines.append('rpc.discover returns everything as JSON Schema.')
+    lines.append("Commands: help, whoami, quit")
     return "\n".join(lines)
 
 

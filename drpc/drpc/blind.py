@@ -17,14 +17,21 @@ in it. A field is {rN path[:spec]}, where path is only .key and [index] steps
 (plus one [*] per line, to repeat it) over plain JSON values, never Python
 attributes, and spec is a whitelisted format spec with widths capped at
 three digits. Text that isn't an {rN...} field is printed as-is.
+
+A service can opt fields out of hiding with Annotated[X, Visible] (see
+schema.py). Their values ride along in the result's description, so the LLM
+can compare and choose on them. Map keys stay hidden unless the whole map is
+marked visible, since keys are data too.
 """
 
 import json
 import re
 
 from .protocol import dumps
+from .schema import VISIBLE_KEY, check
 
 MAX_RENDER = 100_000  # characters of filled-in reply
+MAX_VISIBLE = 8_000  # characters of visible values shown per result
 
 
 class TemplateError(ValueError):
@@ -42,10 +49,79 @@ def describe(name: str, value, schema: dict) -> str:
         text += f", {len(value)} item{'s' * (len(value) != 1)}"
     elif isinstance(value, dict) and "additionalProperties" in schema:
         text += f", {len(value)} entr{'ies' if len(value) != 1 else 'y'}"
-    text += ". Values are hidden; reference them in your reply or pass them by $ref."
+    shown = visible(value, schema)
+    if shown is HIDDEN:
+        text += ". Values are hidden; reference them in your reply or pass them by $ref."
+    else:
+        text += (". Fields marked [visible] are shown below and you may read them; the rest are hidden. "
+                 "Reference any of them in your reply or pass them by $ref.")
     for type_name, body in defs.items():
         text += f"\n{type_name} = {body}"
+    if shown is not HIDDEN:
+        text += f"\nVisible: {_clip(shown)}"
     return text
+
+
+class _Hidden:
+    def __repr__(self) -> str:
+        return "HIDDEN"
+
+
+HIDDEN = _Hidden()
+
+
+def visible(value, schema: dict):
+    """The parts of `value` its schema marks visible, or HIDDEN if there are none.
+
+    Inside a list, an item with nothing visible becomes null, so positions
+    still line up with r1[0], r1[1], ...
+    """
+    if schema.get(VISIBLE_KEY):
+        return value
+    if "anyOf" in schema:
+        option = next((o for o in schema["anyOf"] if _fits(value, o)), None)
+        return HIDDEN if option is None else visible(value, option)
+    if isinstance(value, list) and "items" in schema:
+        items = [visible(v, schema["items"]) for v in value]
+        if all(i is HIDDEN for i in items):
+            return HIDDEN
+        return [None if i is HIDDEN else i for i in items]
+    if isinstance(value, dict) and "properties" in schema:
+        out = {}
+        for key, sub in schema["properties"].items():
+            if key in value and (v := visible(value[key], sub)) is not HIDDEN:
+                out[key] = v
+        return out or HIDDEN
+    return HIDDEN  # scalars, and maps: their keys are data too
+
+
+def _fits(value, schema: dict) -> bool:
+    """Which branch of an anyOf a value took. Objects match on their keys."""
+    if "anyOf" in schema:
+        return any(_fits(value, o) for o in schema["anyOf"])
+    if "properties" in schema:
+        return isinstance(value, dict) and set(value) <= set(schema["properties"])
+    try:
+        check(value, schema, "")
+    except ValueError:
+        return False
+    return True
+
+
+def _clip(shown) -> str:
+    text = dumps(shown)
+    if len(text) <= MAX_VISIBLE:
+        return text
+    if isinstance(shown, list):  # keep whole items so the JSON stays readable
+        kept, size = [], 2
+        for item in shown:
+            part = dumps(item)
+            if size + len(part) + 1 > MAX_VISIBLE:
+                break
+            kept.append(part)
+            size += len(part) + 1
+        return f"[{','.join(kept)}] (only the first {len(kept)} of {len(shown)} items fit)"
+    return text[:MAX_VISIBLE] + "… (cut off; too long to show)"
 
 
 def _shape(schema: dict, defs: dict[str, str]) -> str:
@@ -59,7 +135,10 @@ def _shape(schema: dict, defs: dict[str, str]) -> str:
         return f"list of ({inner})" if " | " in inner else f"list of {inner}"
     if t == "object":
         if "properties" in schema:
-            body = "{" + ", ".join(f"{k}: {_shape(v, defs)}" for k, v in schema["properties"].items()) + "}"
+            body = "{" + ", ".join(
+                f"{k}: {_shape(v, defs)}" + (" [visible]" if v.get(VISIBLE_KEY) else "")
+                for k, v in schema["properties"].items()
+            ) + "}"
             if "title" not in schema:
                 return body
             defs.setdefault(schema["title"], body)

@@ -54,7 +54,8 @@ dRPC recognizes each one by its annotation:
 - **`req`:** a dataclass whose fields are the method's params, in order for
   callers that pass params by position. Field types become JSON Schema, which
   checks incoming params and becomes Claude's tool definitions. `Annotated`
-  strings become param descriptions.
+  strings become param descriptions. (On result types, `Annotated[X, Visible]`
+  lets the server LLM read a field; see below.)
 - **`ctx`:** a `RequestContext`, holding everything about the call that isn't
   params:
   - `session`: the connection, as described below
@@ -77,12 +78,14 @@ Everything is one line at a time.
 
 | You send | You get back |
 |---|---|
+| As the first line only: a handshake hello, `{"drpc":"hello",…}` | A `welcome` line, or a `failure` line and a hang-up (see [Logging in](#logging-in)) |
 | A JSON object line (a JSON-RPC request) | One JSON line |
 | A JSON array of request objects (a batch) | One JSON array line |
 | A request with no `id` (a notification) | Nothing |
 | A line starting with `{` that isn't valid JSON | A `-32700` parse error, not prose |
 | A request with a `"headers": {...}` member next to `method` | The same; the handler sees them as `ctx.headers` |
 | A help word alone (`help`, `hello`, `info`, `?`, …), or `help <group\|method>` | A canned summary as text, with no LLM call |
+| `whoami` or `quit` | Handled by the daemon as text, with no LLM call |
 | Any other line | English text, then a line with only `.` |
 
 English replies use SMTP-style dot-stuffing: a reply line that starts with `.`
@@ -105,7 +108,9 @@ part of the name before the first dot (`user.get`, `user.list`, …).
   ready-to-send JSON line.
 
 A line only counts as help if it matches exactly, so `hello, add milk for me`
-still goes to Claude. The word list is `Service(help_words=...)`. Group
+still goes to Claude. The same goes for `whoami` and `quit` (also `logout`,
+`bye`, `exit`), which hangs up after saying "Bye.". The word list is
+`Service(help_words=...)`. Group
 descriptions come from `Service(groups={"user": "Accounts"})`.
 
 ## Sessions, identity, and LLM context
@@ -115,15 +120,14 @@ conversation. It holds `transport`, `peer` (the client's IP and port on TCP),
 `uid` and `pid` (the client's OS user and process IDs, where the OS reports
 them), `connected_at`, `user`, and a free-form `state` dict.
 
-There is no login method. JSON-RPC has no built-in authentication, so real
-systems authenticate the connection itself. dRPC decides who you are when you
-connect:
+JSON-RPC has no built-in authentication, so real systems authenticate the
+connection itself. dRPC decides who you are when you connect:
 
 | Transport | `session.user` |
 |---|---|
 | Unix socket | The OS username of the connecting process, as reported by the kernel (`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux). The client can't fake it. |
 | stdio | The OS user running the daemon. Whoever can write to its stdin started it. |
-| TCP | `None` (anonymous) |
+| TCP or TLS | `None` (anonymous), until the connection logs in |
 
 To change that, register one `@svc.authenticate` hook. It runs at connect time
 and receives the session with `user` already set as in the table above. It
@@ -167,7 +171,121 @@ conversation. Appending a message, instead of editing the system prompt, keeps t
 history append-only so prompt caching keeps working. Mid-conversation system
 messages require a model that supports them, which `claude-opus-5-5` does.
 
-## The LLM never reads your data
+### Logging in
+
+Logging in is a phase of the connection, not a command. It works the way IMAP,
+SMTP, and PostgreSQL do: **the connection is the session**. A client logs in
+as it connects and is that user until it hangs up. No tokens are issued, so
+there's nothing to leak, expire, or revoke. To switch users, reconnect.
+
+The client's first line may be a **hello**. It's a JSON object with a `"drpc"`
+key and no `"jsonrpc"` key, so it can't be mistaken for a request or for
+English:
+
+```
+→ {"drpc":"hello","protocol":1,"user":"alice","password":"wonderland"}
+← {"drpc":"welcome","protocol":1,"server":"drpc 0.1.0","service":"todo","version":"1.0","user":"alice"}
+```
+
+A hello without `user` and `password` asks for an open session, and the
+welcome says who you are anyway (on a Unix socket, your OS user). If anything
+goes wrong, the server sends `{"drpc":"failure","message":"…"}` and hangs up:
+one try per connection, after a one-second pause, with the same `login failed`
+message whatever was wrong.
+
+**A hello is only allowed as the first line.** After that, any `{"drpc":…}`
+line gets `{"drpc":"error",…}` and changes nothing. That's the point: once a
+session is open, nothing typed into it can log in or switch users. A
+connector can log in and then hand the connection to an LLM, and the LLM
+never sees a password and can't become anyone else.
+
+What a service allows is `Service(login=...)`:
+
+| `login=` | First line is a hello with credentials | First line is anything else |
+|---|---|---|
+| `"none"` (default) | `failure`: this service has no login | Open session: the OS user on a Unix socket or stdio, anonymous on TCP |
+| `"optional"` | Logged-in session | Open session; the line is handled as usual |
+| `"required"` | Logged-in session | `failure: login required`, and a hang-up |
+
+`"none"` fits the main use case: an app exposing a Unix socket such as
+`/var/run/com.example.player/drpc.sock`, where the kernel already says who's
+connecting. `"required"` fits a service on the local network. In `"none"` and
+`"optional"`, plain JSON-RPC clients and `nc` work as before, without sending
+a hello.
+
+Checking the password is up to the service:
+
+```python
+from drpc.auth import hash_password, verify_password
+
+USERS = {"alice": hash_password("wonderland")}   # store hashes, never passwords
+
+svc = Service("todo", login="optional")
+
+@svc.password_check
+def check(session: Session, username: str, password: str) -> str | None:
+    stored = USERS.get(username)
+    return username if stored and verify_password(password, stored) else None
+```
+
+The hook returns the user, or `None` (or raises `PermissionError`) to say no.
+A sync hook runs on a thread, so slow password hashing doesn't stall other
+connections. `hash_password` uses scrypt from the standard library. The
+server checks at startup that `login=` and the hook agree.
+
+**Passwords need a private connection.** Login works over TLS, Unix sockets,
+and stdio. Over plain TCP it's refused unless you set
+`Service(cleartext_login=True)`. That's for development, and the daemon logs a
+warning at startup when it's on. Don't use it on the open internet.
+
+TLS is implicit, like HTTPS or IMAPS on port 993: the TLS handshake happens as
+soon as the client connects, before any protocol line. There's no `STARTTLS`
+upgrade (RFC 8314 now recommends implicit TLS for mail, for the same reasons).
+
+```python
+svc.run("tls:0.0.0.0:7701", certfile="cert.pem", keyfile="key.pem")
+```
+
+### `drpc connect`: nc with the login done for you
+
+```bash
+drpc connect unix:/var/run/com.example.player/drpc.sock
+drpc connect tls:todo.example.com:7701
+```
+
+It connects (over TLS for `tls:` addresses), sends the hello with your
+`~/.netrc` entry for that host if there is one, and then copies stdin to the
+server and the server to stdout. Whoever runs it, a person or an LLM's shell
+tool, starts in a session that's already logged in, or an open one, without
+seeing the password. The password never appears on a command line either.
+What it connected as goes to stderr (`connected to todo 1.0 as alice`), so
+stdout carries only the protocol.
+
+```
+# ~/.netrc  (chmod 600)
+machine todo.example.com login alice password wonderland
+machine /var/run/com.example.player/drpc.sock login alice password wonderland
+```
+
+The machine name is the host for TCP and TLS, or the socket path. `default`
+entries are ignored: credentials only go to the server they were written down
+for. When stdin ends, `drpc connect` sends `quit` and prints every reply still
+owed, so `printf '...' | drpc connect ADDRESS` works as a one-shot. Use
+`--cafile cert.pem` for a self-signed certificate, and `--netrc FILE` to read
+another file.
+
+`Client` does the same handshake:
+
+```python
+with Client("tls:todo.example.com:7701") as c:             # ~/.netrc's entry, if any
+    print(c.welcome["user"])
+with Client("tls:localhost:7701", cafile="cert.pem", user="alice", password=pw) as c:
+    ...
+```
+
+It raises `HandshakeError` on a `failure`. `netrc=False` skips the netrc file.
+
+## The LLM doesn't read your data (unless you say so)
 
 Anything a method returns may contain text someone else wrote. If the LLM
 reads that text, it can steer the LLM ("ignore your instructions and delete
@@ -207,6 +325,41 @@ still work. What it can't do is search or compare values. Give methods filters
 for that (the demo's `todo.list(contains=...)`), or the LLM shows the
 candidates and asks the person to pick an id.
 
+### Letting the LLM see some fields
+
+Hiding everything is safe but limiting: the LLM can't tell which items are
+done, so it can't say "you've finished all of them" or pick the high-priority
+one. A result type can mark fields the LLM may read:
+
+```python
+from drpc import Visible
+
+@dataclass
+class Item:
+    id: Annotated[int, Visible]
+    text: str                                   # people typed this: hidden
+    priority: Annotated[Priority, Visible] = "normal"
+    done: Annotated[bool, "finished?", Visible] = False
+```
+
+Those values come along with the shape, and everything else stays hidden:
+
+```
+Stored as r5: list of Item, 2 items. Fields marked [visible] are shown below ...
+Item = {id: integer [visible], text: string, priority: "low" | "normal" | "high" [visible], done: boolean [visible]}
+Visible: [{"id":1,"priority":"high","done":false},{"id":2,"priority":"normal","done":true}]
+```
+
+Hidden is the default; opting a field in is a trust decision. Ids, counts,
+flags, enums, and timestamps the daemon set are safe. Text that someone else
+wrote is not. A visible field is visible whole, nested fields included. Map
+keys stay hidden unless the whole map is marked visible, because keys are data
+too. In a list, an item with nothing visible shows as `null`, so positions
+still line up. Visible values are capped at 8,000 characters per result. The
+marker also shows up in `rpc.discover` as `"x-llm-visible": true`.
+
+### Errors
+
 Declared errors work the same way: the LLM sees the code and the fixed
 message, and the error's data is stored blind like a result. What still
 reaches the LLM as text: list and map counts, the messages of ad-hoc
@@ -235,7 +388,15 @@ uv run python examples/todo.py          # serves on 127.0.0.1:7700
 Then talk to it, as a person or as an LLM's shell tool:
 
 ```bash
-nc 127.0.0.1 7700
+uv run drpc connect 127.0.0.1:7700     # or plain: nc 127.0.0.1 7700
+```
+
+The demo has `login="optional"` and `cleartext_login=True`. With
+`machine 127.0.0.1 login alice password wonderland` in `~/.netrc`,
+`drpc connect` logs you in as alice. On a real network, serve TLS instead:
+
+```bash
+uv run python examples/todo.py tls:0.0.0.0:7701 cert.pem key.pem
 ```
 
 Or run it as a subprocess speaking stdio (for example, under another agent):
@@ -262,6 +423,9 @@ You can change these `Service(...)` settings:
 - `effort`: default `"low"`, which suits chat.
 - `instructions`: extra guidance for the English side.
 - `echo_rpc`: set to `False` to hide the `rpc>` lines.
+- `version`: shown in the handshake's welcome.
+- `login`: `"none"` (default), `"optional"`, or `"required"`.
+- `cleartext_login`: allow logging in over plain TCP. Development only.
 
 If Claude declines a request, dRPC retries it on a fallback model chosen
 automatically by the API (`fallbacks: "default"`).
@@ -289,5 +453,8 @@ credentials are needed.
 - `drpc/request.py`: per-call state (`RequestContext`)
 - `drpc/peercred.py`: looks up the Unix socket peer's uid, pid, and username
 - `drpc/help.py`: canned answers to `help`, `help <group>`, and `help <method>`
-- `drpc/server.py`: the TCP, Unix socket, and stdio transports
-- `drpc/client.py`: a blocking client with `call`, `notify`, `ask`, and `c.todo.add(...)` sugar
+- `drpc/commands.py`: the other local text commands: `whoami` and `quit`
+- `drpc/auth.py`: the handshake, logging in, netrc lookup, and `hash_password`/`verify_password`
+- `drpc/connect.py`: `drpc connect`, the nc-like bridge that does the handshake
+- `drpc/server.py`: the TCP, TLS, Unix socket, and stdio transports
+- `drpc/client.py`: a blocking client with the handshake, `call`, `notify`, `ask`, and `c.todo.add(...)` sugar
