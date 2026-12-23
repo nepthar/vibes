@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""blorm, the weB LOgging platfoRM: write drafts, save them, publish them, and
+render the site.
+
+Posts are text files turned into HTML by the command site.toml names as
+`render`. This script owns the page around each post; the renderer owns what
+is inside it. It asks two things of the renderer, both reading the post on
+stdin: `--fragment` prints the post as an HTML <article>, and `--meta` prints
+its metadata as a JSON object.
+
+A blog is a folder with a site.toml: drafts/, posts/, theme/ and media/ beside
+it. blorm works on the blog it is run in (or in a folder above), or the one
+-C names. The site is written to the blog's public/. Serving it is someone
+else's job.
+"""
+
+import argparse
+import datetime
+import functools
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tomllib
+from email.utils import format_datetime
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from string import Template
+
+EXT = ".article"
+SAVE = "save: "
+SITE_FILE = "site.toml"
+
+
+def find_blog(start: Path) -> Path:
+  """The folder holding site.toml: start, or the nearest one above it."""
+  for folder in (start, *start.parents):
+    if (folder / SITE_FILE).is_file():
+      return folder
+  raise SystemExit(
+    f"No {SITE_FILE} in {start} or above it; run blorm in a blog, or name one with -C."
+  )
+
+
+def use_blog(root: Path) -> None:
+  """Point every path and setting at the blog in root."""
+  global ROOT, DRAFTS, POSTS, THEME, MEDIA, PUBLIC, PREVIEW, SITE, RENDER
+  ROOT = root
+  DRAFTS, POSTS = root / "drafts", root / "posts"
+  THEME, MEDIA = root / "theme", root / "media"
+  PUBLIC, PREVIEW = root / "public", root / ".preview"
+  SITE = tomllib.loads((root / SITE_FILE).read_text())
+  RENDER = [os.path.expanduser(part) for part in shlex.split(SITE["render"])]
+
+
+def git(*args: str) -> str:
+  return subprocess.run(
+    ["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True
+  ).stdout
+
+
+def slugify(title: str) -> str:
+  slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+  if not slug:
+    raise SystemExit(f"Can't make a file name from {title!r}; use some letters.")
+  return slug
+
+
+# drafts/draft-<slug>.article, and posts/<year>/<yyyy-mm-dd>-<slug>.article.
+DRAFT_PREFIX = "draft-"
+POST_NAME = re.compile(r"^(\d{4})-\d{2}-\d{2}-(.+)$")
+
+
+def slug_of(arg: str) -> str:
+  """The slug in a slug, a draft's or post's file name, or a path to one."""
+  name = Path(arg).name.removesuffix(EXT)
+  if m := POST_NAME.match(name):
+    return m.group(2)
+  return name.removeprefix(DRAFT_PREFIX)
+
+
+def draft_path(slug: str) -> Path:
+  return DRAFTS / f"{DRAFT_PREFIX}{slug}{EXT}"
+
+
+def published(slug: str) -> Path | None:
+  """The post published under this slug, in any year."""
+  return next((p for p in sorted(POSTS.glob(f"*/*{EXT}")) if slug_of(p.name) == slug), None)
+
+
+def post_url(path: Path, draft: bool) -> str:
+  """Where a post is on the site: /<year>/<slug>/, or /drafts/<slug>/ in a preview."""
+  if draft:
+    return f"drafts/{slug_of(path.name)}"
+  return f"{path.parent.name}/{slug_of(path.name)}"
+
+
+def renderer(flag: str, path: Path) -> str:
+  """What the site's renderer prints for one post."""
+  done = subprocess.run([*RENDER, flag], input=path.read_text(), capture_output=True, text=True)
+  if done.returncode:
+    raise SystemExit(f"{' '.join(RENDER)} {flag} failed on {path.relative_to(ROOT)}:\n{done.stderr.strip()}")
+  return done.stdout
+
+
+def read_meta(path: Path) -> dict[str, str]:
+  return json.loads(renderer("--meta", path))
+
+
+def set_meta(path: Path, key: str, value: str) -> None:
+  """Add a metadata line. Metadata is the first lines of the file, one per key."""
+  lines = path.read_text().splitlines(keepends=True)
+  n = len(read_meta(path))
+  path.write_text("".join(lines[:n] + [f"{key}: {value}\n"] + lines[n:]))
+
+
+def edit(path: Path) -> None:
+  editor = os.environ.get("EDITOR")
+  if editor:
+    subprocess.run([*shlex.split(editor), str(path)])
+
+
+def cmd_draft(args) -> None:
+  slug = slugify(args.title)
+  path = draft_path(slug)
+  for existing in (path, published(slug)):
+    if existing and existing.exists():
+      raise SystemExit(f"{existing.relative_to(ROOT)} already exists.")
+  DRAFTS.mkdir(exist_ok=True)
+  today = datetime.date.today().isoformat()
+  path.write_text(f"title: {args.title}\nstarted_at: {today}\n\n")
+  print(path.relative_to(ROOT))
+  edit(path)
+
+
+def cmd_publish(args) -> None:
+  slug = slug_of(args.draft)
+  src = draft_path(slug)
+  if not src.exists():
+    raise SystemExit(f"No draft {src.relative_to(ROOT)}; `blorm drafts` lists them.")
+  if existing := published(slug):
+    raise SystemExit(f"{slug} is already published, as {existing.relative_to(ROOT)}.")
+  today = datetime.date.today()
+  dst = POSTS / str(today.year) / f"{today.isoformat()}-{slug}{EXT}"
+  set_meta(src, "date", today.isoformat())
+  dst.parent.mkdir(parents=True, exist_ok=True)
+  src.rename(dst)
+  git("add", str(dst))
+  git("rm", "--cached", "--quiet", "--ignore-unmatch", str(src))
+  title = read_meta(dst).get("title", slug)
+  git("commit", "--quiet", "-m", f"publish: {title}")
+  print(f"Published {dst.relative_to(ROOT)}")
+  cmd_build(args)
+
+
+def cmd_save(args) -> None:
+  if git("status", "--porcelain"):
+    git("add", "-A")
+    git("commit", "--quiet", "-m", f"{SAVE}{args.message}")
+    print(git("log", "-1", "--stat", "--format=%h %s").strip())
+  else:
+    print("Nothing has changed since the last commit.")
+  cmd_build(args)
+
+
+def cmd_drafts(args) -> None:
+  for path in sorted(DRAFTS.glob(f"*{EXT}")):
+    print(f"{slug_of(path.name):30} {read_meta(path).get('title', '')}")
+
+
+def render(path: Path) -> str:
+  """The <article> the renderer makes of one file."""
+  return renderer("--fragment", path)
+
+
+def revisions(path: Path) -> list[tuple[str, str]]:
+  done = subprocess.run(
+    ["git", "-C", str(ROOT), "log", "--format=%as%x09%s", "--", str(path.relative_to(ROOT))],
+    capture_output=True, text=True,
+  )
+  # No repo, or one with no commits yet: nothing to list.
+  log = done.stdout if done.returncode == 0 else ""
+  return [
+    (date, subject.removeprefix(SAVE))
+    for date, _, subject in (line.partition("\t") for line in log.splitlines())
+    if subject.startswith(SAVE)
+  ]
+
+
+def page(title: str, content: str) -> str:
+  template = Template((THEME / "page.html").read_text())
+  return template.substitute(
+    title=html.escape(title), site=html.escape(SITE["title"]), content=content
+  )
+
+
+# What the renderer puts in the margin, as Tufte CSS names it. A post with
+# none of these is marked narrow, for a theme to give it no margin column.
+MARGIN_MARKS = ('class="sidenote"', 'class="marginnote"', "<figcaption")
+
+DEFAULT_LOCATION = "Somewhere in the \u2019verse"
+
+
+def ordinal(day: int) -> str:
+  suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+  return f"{day}{suffix}"
+
+
+def long_date(date: str) -> str:
+  """2026-11-01 as November 1st, 2026."""
+  d = datetime.date.fromisoformat(date)
+  return f"{d:%B} {ordinal(d.day)}, {d.year}"
+
+
+def location_html(meta: dict[str, str]) -> str:
+  return html.escape(meta.get("location") or DEFAULT_LOCATION)
+
+
+def post_html(path: Path, date: str, meta: dict[str, str]) -> str:
+  """The post as two cards: its title with the byline, then its body."""
+  article = render(path)
+  head, sep, body = article.partition("</h1>")
+  if not sep:
+    raise SystemExit(f"The renderer gave {path.relative_to(ROOT)} no <h1> title.")
+  when = '<span class="draft">Draft</span>' if date == "draft" else html.escape(long_date(date))
+  where = location_html(meta)
+  byline = f'<p class="byline"><span>{when}</span><span>{where}</span></p>'
+  head = head.replace("<h1>", '<header class="card">\n<h1>', 1)
+  if not any(mark in article for mark in MARGIN_MARKS):
+    head = head.replace("<article>", '<article class="narrow">', 1)
+  # A subtitle the renderer puts under the title belongs in the title card.
+  subtitle = re.match(r'\s*(<p class="subtitle">.*?</p>)', body, re.S)
+  if subtitle:
+    byline = f"{subtitle.group(1)}\n{byline}"
+    body = body[subtitle.end():]
+  body = body.rsplit("</article>", 1)[0]
+  revs = revisions(path) if path.is_relative_to(POSTS) else []
+  if revs:
+    items = "".join(f"<li>{d} &mdash; {html.escape(desc)}</li>" for d, desc in revs)
+    body += f'<section class="revisions"><p>Revisions</p><ul>{items}</ul></section>'
+  return f'{head}</h1>\n{byline}\n</header>\n<div class="card">{body}</div>\n</article>'
+
+
+def version() -> str:
+  """The blog's commit, as its first 8 characters; -dirty if files have changed since."""
+  head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+  if head.returncode:
+    return ""
+  status = subprocess.run(
+    ["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True
+  )
+  return head.stdout.strip()[:8] + ("-dirty" if status.stdout.strip() else "")
+
+
+def site_footer(posts) -> str:
+  """The copyright notice and the blog's commit, for the foot of the front page."""
+  parts = []
+  author = SITE.get("author")
+  if author:
+    years = [int(date[:4]) for draft, date, *_ in posts if not draft and date]
+    first, now = min(years, default=datetime.date.today().year), datetime.date.today().year
+    span = f"{first}" if first == now else f"{first}\u2013{now}"
+    parts.append(f"\u00a9 {span} {html.escape(author)}")
+  parts.append('<a href="/feed.xml">RSS</a>')
+  if sha := version():
+    parts.append(f'<span class="version">{sha}</span>')
+  return f'<footer class="site">{" &middot; ".join(parts)}</footer>' if parts else ""
+
+
+def index_html(posts) -> str:
+  """The banner, then a card of posts grouped by month, drafts first."""
+  groups: dict[str, list[str]] = {}
+  for draft, date, slug, title, _, meta in posts:
+    if draft:
+      group, when = "Drafts", '<span class="draft">draft</span>'
+    else:
+      d = datetime.date.fromisoformat(date)
+      group, when = f"{d:%B %Y}", f"{d:%b} {d.day}"
+    groups.setdefault(group, []).append(
+      f'<li><span class="date">{when}</span><a href="/{slug}/">{html.escape(title)}</a>'
+      f'<span class="location">{location_html(meta)}</span></li>'
+    )
+  sections = "".join(
+    f'<section><h2>{html.escape(g)}</h2><ul class="posts">{"".join(items)}</ul></section>'
+    for g, items in groups.items()
+  )
+  banner = SITE.get("banner")
+  subtitle = SITE.get("subtitle")
+  tagline = f'<p class="site-subtitle">{html.escape(subtitle)}</p>' if subtitle else ""
+  img = f'<img class="banner" src="/{html.escape(banner)}" alt="">\n' if banner else ""
+  return (
+    f'{img}<article class="card posts"><h1>{html.escape(SITE["title"])}</h1>{tagline}'
+    f"{sections}</article>\n{site_footer(posts)}"
+  )
+
+
+def check_post(path: Path, meta: dict[str, str]) -> None:
+  """Refuse a post whose file name, year folder and date: disagree."""
+  where = path.relative_to(ROOT)
+  date = meta.get("date", "")
+  if not POST_NAME.match(path.stem):
+    raise SystemExit(f"{where} isn't named <yyyy-mm-dd>-<slug>{EXT}; `blorm publish` names posts.")
+  if not path.stem.startswith(f"{date}-"):
+    raise SystemExit(f"{where} has date: {date or '(none)'}, which isn't the date its name starts with; make them agree.")
+  if path.parent.name != date[:4]:
+    raise SystemExit(f"{where} is dated {date} but isn't in posts/{date[:4]}/; move it there.")
+
+
+def build(out: Path, with_drafts: bool) -> int:
+  sources = [(p, False) for p in POSTS.glob(f"*/*{EXT}")]
+  if with_drafts:
+    sources += [(p, True) for p in DRAFTS.glob(f"*{EXT}")]
+  posts = []
+  for path, draft in sources:
+    meta = read_meta(path)
+    if not draft:
+      check_post(path, meta)
+    date = "draft" if draft else meta["date"]
+    title = meta.get("title", slug_of(path.name))
+    posts.append((draft, date, post_url(path, draft), title, path, meta))
+  posts.sort(key=lambda p: (p[0], p[1], p[2]), reverse=True)
+
+  if out.exists():
+    shutil.rmtree(out)
+  shutil.copytree(THEME, out, ignore=shutil.ignore_patterns("page.html"))
+  if MEDIA.exists():
+    shutil.copytree(MEDIA, out / "media")
+
+  for draft, date, url, title, path, meta in posts:
+    (out / url).mkdir(parents=True)
+    (out / url / "index.html").write_text(page(title, post_html(path, date, meta)))
+
+  (out / "index.html").write_text(page(SITE["title"], index_html(posts)))
+  (out / "feed.xml").write_text(feed([p[:5] for p in posts if not p[0]]))
+  return len(posts)
+
+
+def feed_body(path: Path, url: str) -> str:
+  """A post's HTML for a feed reader: without its title, which the item has,
+  and with the site's own links made absolute, since a reader isn't on it."""
+  body = render(path)
+  body = re.sub(r"<h1>.*?</h1>\s*", "", body, count=1, flags=re.S)
+  return re.sub(r'(\s(?:src|href))="/(?!/)', rf'\1="{url}/', body)
+
+
+def feed(posts) -> str:
+  """The site's RSS 2.0 feed: every published post, newest first, in full."""
+  url = SITE["url"].rstrip("/")
+  items = []
+  for _, date, slug, title, path in posts:
+    when = datetime.datetime.fromisoformat(date).replace(tzinfo=datetime.UTC)
+    items.append(
+      f"<item><title>{html.escape(title)}</title>"
+      f"<link>{url}/{slug}/</link><guid isPermaLink=\"true\">{url}/{slug}/</guid>"
+      f"<pubDate>{format_datetime(when)}</pubDate>"
+      f"<description>{html.escape(feed_body(path, url))}</description></item>"
+    )
+  built = format_datetime(datetime.datetime.now(datetime.UTC).replace(microsecond=0))
+  language = f"<language>{html.escape(SITE['language'])}</language>" if SITE.get("language") else ""
+  return (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>'
+    f"<title>{html.escape(SITE['title'])}</title><link>{url}/</link>"
+    f"<description>{html.escape(SITE.get('subtitle') or SITE['title'])}</description>"
+    f'<atom:link href="{url}/feed.xml" rel="self" type="application/rss+xml"/>'
+    f"{language}<lastBuildDate>{built}</lastBuildDate>"
+    f"{''.join(items)}</channel></rss>\n"
+  )
+
+
+def cmd_build(args) -> None:
+  n = build(PUBLIC, with_drafts=False)
+  print(f"Built {n} posts into {PUBLIC.relative_to(ROOT)}")
+
+
+def cmd_preview(args) -> None:
+  n = build(PREVIEW, with_drafts=True)
+  handler = functools.partial(SimpleHTTPRequestHandler, directory=str(PREVIEW))
+  server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+  print(f"Previewing {n} posts and drafts at http://127.0.0.1:{args.port}/")
+  try:
+    server.serve_forever()
+  except KeyboardInterrupt:
+    pass
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(prog="blorm", description=__doc__.split("\n\n")[0].replace("\n", " "))
+  parser.add_argument("-C", dest="blog", type=Path, help="The blog to work on (default: the one this folder is in)")
+  sub = parser.add_subparsers(required=True)
+
+  p = sub.add_parser("draft", help="Start a draft and open it in $EDITOR")
+  p.add_argument("title")
+  p.set_defaults(func=cmd_draft)
+
+  p = sub.add_parser("drafts", help="List drafts")
+  p.set_defaults(func=cmd_drafts)
+
+  p = sub.add_parser("publish", help="Date a draft, move it to posts/, commit, render")
+  p.add_argument("draft", help="The draft's slug or path")
+  p.set_defaults(func=cmd_publish)
+
+  p = sub.add_parser("save", help="Commit every change and render the site into public/")
+  p.add_argument("message")
+  p.set_defaults(func=cmd_save)
+
+  p = sub.add_parser("build", help="Render the site into public/ without committing")
+  p.set_defaults(func=cmd_build)
+
+  p = sub.add_parser("preview", help="Build posts and drafts, and serve them")
+  p.add_argument("--port", type=int, default=8000)
+  p.set_defaults(func=cmd_preview)
+
+  args = parser.parse_args()
+  use_blog(find_blog((args.blog or Path.cwd()).resolve()))
+  args.func(args)
+
+
+if __name__ == "__main__":
+  main()

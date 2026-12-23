@@ -11,3 +11,6 @@ a simple journaling app, designed to run kelso's platform. Trivial to deploy
 
 ## Keyspace Walk
 Walk the keyspace of phone numbers, addresses, pin codes, etc. Each address is 1x1ft. See how long it takes you to get to the other side of ipv6.
+
+## [Blorm](blorm/)
+A static blog generator for plain-text posts. It handles drafts, publishing, previews and RSS, and uses the renderer configured by each blog.
